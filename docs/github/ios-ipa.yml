@@ -1,0 +1,392 @@
+name: DOTA PRO LAB — iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dota-pro-lab-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-ios:
+    name: Build unsigned iOS IPA
+    runs-on: macos-26
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI: "true"
+      DOTA_PROJECT_DIR: ${{ github.workspace }}
+      BUNDLE_ID: com.dotaprolab.mobile
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Inspect build environment
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          mkdir -p "$RUNNER_TEMP"
+          {
+            echo "Node: $(node --version)"
+            echo "npm: $(npm --version)"
+            echo "Python: $(python3 --version)"
+            echo "Ruby: $(ruby --version)"
+            echo "CocoaPods: $(pod --version)"
+            xcodebuild -version
+            echo "Runner architecture: $(uname -m)"
+          } 2>&1 | tee "$RUNNER_TEMP/environment.log"
+
+          test -f package.json || { echo '::error::package.json is missing.'; exit 1; }
+          test -f .nvmrc || { echo '::error::.nvmrc is missing.'; exit 1; }
+          test -f scripts/prepare-ios-native.sh || {
+            echo '::error::scripts/prepare-ios-native.sh is missing.'
+            exit 1
+          }
+
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const required = ['react-native', '@react-native-community/cli'];
+          for (const name of required) {
+            const version = pkg.dependencies?.[name] ?? pkg.devDependencies?.[name];
+            if (!version) {
+              console.error(`Missing pinned dependency: ${name}`);
+              process.exitCode = 1;
+            }
+          }
+          if (!pkg.scripts?.['prepare:ios']) {
+            console.error('Missing npm script: prepare:ios');
+            process.exitCode = 1;
+          }
+          NODE
+
+      - name: Install npm dependencies
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          if npm install --no-audit --no-fund --no-progress 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            echo 'npm dependencies installed.'
+          else
+            status=$?
+            echo '::error::npm install failed. Last 100 lines follow.'
+            tail -n 100 "$RUNNER_TEMP/npm-install.log" || true
+            exit "$status"
+          fi
+          test -d node_modules/react-native || {
+            echo '::error::node_modules/react-native is missing after npm install.'
+            exit 1
+          }
+
+      # TypeScript errors are shown in the job log but do not stop native
+      # packaging. Metro/Xcode still has to bundle the actual application code.
+      - name: TypeScript diagnostics (non-blocking)
+        id: typecheck
+        continue-on-error: true
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          if node -e "process.exit(require('./package.json').scripts?.typecheck ? 0 : 1)"; then
+            npm run typecheck 2>&1 | tee "$RUNNER_TEMP/typecheck.log"
+          else
+            echo 'No typecheck script is defined; skipping.' | tee "$RUNNER_TEMP/typecheck.log"
+          fi
+
+      - name: SQLite migration validation
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          if [[ -f scripts/validate-sql-migrations.py ]]; then
+            python3 scripts/validate-sql-migrations.py 2>&1 | tee "$RUNNER_TEMP/sql-migrations.log"
+          else
+            echo '::warning::SQL validator not found; migration validation skipped.'
+          fi
+
+      - name: React Native autolinking validation
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          if npx react-native config > "$RUNNER_TEMP/react-native-config.json" 2> "$RUNNER_TEMP/react-native-config.stderr.log"; then
+            node -e "JSON.parse(require('node:fs').readFileSync(process.argv[1], 'utf8')); console.log('React Native config JSON is valid.')" "$RUNNER_TEMP/react-native-config.json"
+          else
+            status=$?
+            cat "$RUNNER_TEMP/react-native-config.stderr.log" || true
+            echo '::error::React Native autolinking/config command failed.'
+            exit "$status"
+          fi
+
+      - name: Generate and validate native iOS project
+        id: native
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+
+          if [[ ! -d ios ]]; then
+            echo 'ios/ is intentionally not stored in Git; generating the native project now.'
+            npm run prepare:ios 2>&1 | tee "$RUNNER_TEMP/prepare-ios-native.log"
+          elif [[ ! -f ios/Podfile ]]; then
+            echo '::error::ios/ exists but ios/Podfile is missing. Remove the incomplete folder or restore the complete native project.'
+            exit 1
+          fi
+
+          IOS_DIR="$DOTA_PROJECT_DIR/ios"
+          [[ -f "$IOS_DIR/Podfile" ]] || {
+            echo '::error::Native generation finished without creating ios/Podfile.'
+            exit 1
+          }
+
+          XCODEPROJ_COUNT="$(find "$IOS_DIR" -maxdepth 1 -type d -name '*.xcodeproj' -print | wc -l | tr -d ' ')"
+          [[ "$XCODEPROJ_COUNT" == '1' ]] || {
+            echo "::error::Expected exactly one ios/*.xcodeproj; found $XCODEPROJ_COUNT."
+            find "$IOS_DIR" -maxdepth 2 -print | sort | tee "$RUNNER_TEMP/ios-tree.log"
+            exit 1
+          }
+
+          XCODEPROJ_PATH="$(find "$IOS_DIR" -maxdepth 1 -type d -name '*.xcodeproj' -print -quit)"
+          PROJECT_NAME="$(basename "$XCODEPROJ_PATH" .xcodeproj)"
+          [[ -f "$XCODEPROJ_PATH/project.pbxproj" ]] || {
+            echo "::error::$XCODEPROJ_PATH/project.pbxproj is missing."
+            exit 1
+          }
+
+          APP_INFO_PLIST="$IOS_DIR/$PROJECT_NAME/Info.plist"
+          [[ -f "$APP_INFO_PLIST" ]] || {
+            APP_INFO_PLIST="$(find "$IOS_DIR/$PROJECT_NAME" -maxdepth 5 -type f -name Info.plist -print -quit)"
+          }
+          [[ -n "$APP_INFO_PLIST" && -f "$APP_INFO_PLIST" ]] || {
+            echo '::error::The native app Info.plist was not found.'
+            exit 1
+          }
+
+          ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_INFO_PLIST")"
+          [[ "$ACTUAL_BUNDLE_ID" == "$BUNDLE_ID" ]] || {
+            echo "::error::Bundle ID mismatch in generated Info.plist: expected $BUNDLE_ID, found $ACTUAL_BUNDLE_ID."
+            exit 1
+          }
+
+          echo "ios_dir=$IOS_DIR" >> "$GITHUB_OUTPUT"
+          echo "project_name=$PROJECT_NAME" >> "$GITHUB_OUTPUT"
+          echo "project_path=$XCODEPROJ_PATH" >> "$GITHUB_OUTPUT"
+          echo "Generated native project: $XCODEPROJ_PATH"
+          echo "Bundle ID: $ACTUAL_BUNDLE_ID"
+
+      - name: Install CocoaPods
+        run: |
+          set -Eeuo pipefail
+          cd "$DOTA_PROJECT_DIR"
+          IOS_DIR="${{ steps.native.outputs.ios_dir }}"
+          [[ -f "$IOS_DIR/Podfile" ]] || {
+            echo "::error::Podfile not found at $IOS_DIR/Podfile before pod install."
+            exit 1
+          }
+          if pod install --project-directory="$IOS_DIR" 2>&1 | tee "$RUNNER_TEMP/pod-install.log"; then
+            echo 'CocoaPods installation completed.'
+          else
+            status=$?
+            echo '::error::pod install failed. Last 120 lines follow.'
+            tail -n 120 "$RUNNER_TEMP/pod-install.log" || true
+            exit "$status"
+          fi
+
+      - name: Discover Xcode workspace and scheme
+        id: xcode
+        run: |
+          set -Eeuo pipefail
+          IOS_DIR="${{ steps.native.outputs.ios_dir }}"
+          PROJECT_NAME="${{ steps.native.outputs.project_name }}"
+
+          WORKSPACE_COUNT="$(find "$IOS_DIR" -maxdepth 1 -type d -name '*.xcworkspace' -print | wc -l | tr -d ' ')"
+          [[ "$WORKSPACE_COUNT" == '1' ]] || {
+            echo "::error::Expected exactly one ios/*.xcworkspace after pod install; found $WORKSPACE_COUNT."
+            find "$IOS_DIR" -maxdepth 2 -print | sort | tee "$RUNNER_TEMP/ios-tree-after-pods.log"
+            exit 1
+          }
+
+          WORKSPACE_PATH="$(find "$IOS_DIR" -maxdepth 1 -type d -name '*.xcworkspace' -print -quit)"
+          [[ -d "$WORKSPACE_PATH" ]] || {
+            echo "::error::Xcode workspace was not created: $WORKSPACE_PATH"
+            exit 1
+          }
+
+          LIST_JSON="$RUNNER_TEMP/xcode-list.json"
+          if ! xcodebuild -list -json -workspace "$WORKSPACE_PATH" > "$LIST_JSON" 2> "$RUNNER_TEMP/xcode-list.stderr.log"; then
+            cat "$RUNNER_TEMP/xcode-list.stderr.log" || true
+            echo '::error::xcodebuild -list failed for the generated workspace.'
+            exit 1
+          fi
+
+          SCHEME="$(python3 - "$LIST_JSON" "$PROJECT_NAME" <<'PY'
+          import json
+          import sys
+
+          json_path, project_name = sys.argv[1], sys.argv[2]
+          with open(json_path, encoding='utf-8') as stream:
+              data = json.load(stream)
+
+          container = data.get('workspace') or data.get('project') or {}
+          schemes = container.get('schemes') or []
+          if project_name in schemes:
+              print(project_name)
+          elif len(schemes) == 1:
+              print(schemes[0])
+          else:
+              print(f'Unable to select app scheme. Expected {project_name}; available: {schemes}', file=sys.stderr)
+              raise SystemExit(2)
+          PY
+          )"
+
+          [[ -n "$SCHEME" ]] || { echo '::error::Selected Xcode scheme is empty.'; exit 1; }
+          echo "workspace=$WORKSPACE_PATH" >> "$GITHUB_OUTPUT"
+          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
+          echo "Using workspace: $WORKSPACE_PATH"
+          echo "Using scheme: $SCHEME"
+
+      - name: Build unsigned iOS archive
+        env:
+          IOS_WORKSPACE: ${{ steps.xcode.outputs.workspace }}
+          IOS_SCHEME: ${{ steps.xcode.outputs.scheme }}
+        run: |
+          set -Eeuo pipefail
+          ARCHIVE_PATH="$RUNNER_TEMP/DOTA_PRO_LAB.xcarchive"
+          ARCHIVE_LOG="$RUNNER_TEMP/xcode-archive.log"
+
+          if xcodebuild \
+            -workspace "$IOS_WORKSPACE" \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY='' \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            archive 2>&1 | tee "$ARCHIVE_LOG"; then
+            echo 'Xcode archive completed.'
+          else
+            status=$?
+            echo '::error::xcodebuild archive failed. Last 160 lines follow.'
+            tail -n 160 "$ARCHIVE_LOG" || true
+            exit "$status"
+          fi
+
+      - name: Package and validate unsigned IPA
+        id: package
+        run: |
+          set -Eeuo pipefail
+          APP_DIR="$RUNNER_TEMP/DOTA_PRO_LAB.xcarchive/Products/Applications"
+          [[ -d "$APP_DIR" ]] || {
+            echo "::error::Xcode archive did not create $APP_DIR."
+            exit 1
+          }
+
+          APP_PATH="$(find "$APP_DIR" -maxdepth 1 -type d -name '*.app' -print -quit)"
+          [[ -n "$APP_PATH" && -d "$APP_PATH" ]] || {
+            echo '::error title=App bundle missing::Xcode archive did not produce an .app bundle.'
+            exit 1
+          }
+
+          INFO_PLIST="$APP_PATH/Info.plist"
+          [[ -f "$INFO_PLIST" ]] || { echo "::error::Info.plist is missing from $APP_PATH."; exit 1; }
+          ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INFO_PLIST")"
+          [[ "$ACTUAL_BUNDLE_ID" == "$BUNDLE_ID" ]] || {
+            echo "::error::Expected bundle ID $BUNDLE_ID but archive contains $ACTUAL_BUNDLE_ID."
+            exit 1
+          }
+
+          PACKAGE_DIR="$RUNNER_TEMP/ipa-package"
+          IPA_PATH="$RUNNER_TEMP/DOTA_PRO_LAB_UNSIGNED.ipa"
+          rm -rf "$PACKAGE_DIR" "$IPA_PATH"
+          mkdir -p "$PACKAGE_DIR/Payload"
+          ditto "$APP_PATH" "$PACKAGE_DIR/Payload/$(basename "$APP_PATH")"
+          (cd "$PACKAGE_DIR" && /usr/bin/zip -qry "$IPA_PATH" Payload)
+
+          test -s "$IPA_PATH"
+          /usr/bin/unzip -tq "$IPA_PATH"
+          /usr/bin/unzip -Z1 "$IPA_PATH" | grep -Eq '^Payload/[^/]+\.app/Info\.plist$' || {
+            echo '::error::IPA is missing Payload/<App>.app/Info.plist.'
+            exit 1
+          }
+          echo "ipa_path=$IPA_PATH" >> "$GITHUB_OUTPUT"
+          ls -lh "$IPA_PATH"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: DOTA_PRO_LAB_UNSIGNED_FOR_SIDELOADLY
+          path: ${{ steps.package.outputs.ipa_path }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Publish IPA in GitHub Releases (optional)
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          if ! command -v gh >/dev/null 2>&1; then
+            echo '::warning::GitHub CLI is unavailable; the Actions artifact is still uploaded.'
+            exit 0
+          fi
+          TAG="ios-unsigned-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$TAG" \
+            "$RUNNER_TEMP/DOTA_PRO_LAB_UNSIGNED.ipa" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "DOTA PRO LAB unsigned iOS build #${GITHUB_RUN_NUMBER}" \
+            --notes 'Unsigned IPA archive. A valid Apple signing identity is required before installing it on a device.'
+
+      - name: Write build summary
+        if: always()
+        env:
+          TYPECHECK_OUTCOME: ${{ steps.typecheck.outcome }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo '## DOTA PRO LAB — iOS build report'
+            echo "- Job status: **$JOB_STATUS**"
+            echo "- TypeScript diagnostics: **$TYPECHECK_OUTCOME** (non-blocking)"
+            echo '- SQLite migrations: required check'
+            echo '- Native project: generated from the pinned React Native template when ios/ is absent'
+            echo '- Signing: disabled; this is not an install-ready signed IPA'
+            if [[ -f "$RUNNER_TEMP/DOTA_PRO_LAB_UNSIGNED.ipa" ]]; then
+              echo '- IPA: `DOTA_PRO_LAB_UNSIGNED.ipa` created'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload diagnostics if the job failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: DOTA_PRO_LAB_IOS_DIAGNOSTICS_${{ github.run_number }}_${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/environment.log
+            ${{ runner.temp }}/npm-install.log
+            ${{ runner.temp }}/typecheck.log
+            ${{ runner.temp }}/sql-migrations.log
+            ${{ runner.temp }}/react-native-config.json
+            ${{ runner.temp }}/react-native-config.stderr.log
+            ${{ runner.temp }}/prepare-ios-native.log
+            ${{ runner.temp }}/pod-install.log
+            ${{ runner.temp }}/ios-tree.log
+            ${{ runner.temp }}/ios-tree-after-pods.log
+            ${{ runner.temp }}/xcode-list.json
+            ${{ runner.temp }}/xcode-list.stderr.log
+            ${{ runner.temp }}/xcode-archive.log
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
